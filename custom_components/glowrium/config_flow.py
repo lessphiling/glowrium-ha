@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.components.bluetooth import (
+    BluetoothScanningMode,
     BluetoothServiceInfoBleak,
     async_discovered_service_info,
+    async_process_advertisements,
 )
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_ADDRESS
@@ -14,6 +16,9 @@ import voluptuous as vol
 
 from . import identity
 from .const import DOMAIN, NAME_PREFIX, SERVICE_DATA_UUID
+
+# How long a lamp heard without its name is listened to for one, in seconds.
+NAME_TIMEOUT = 10
 
 
 def _advertised_name(info: BluetoothServiceInfoBleak) -> str | None:
@@ -42,8 +47,32 @@ class GlowriumConfigFlow(ConfigFlow, domain=DOMAIN):
         """Handle a device discovered via the manifest's Bluetooth matcher."""
         await self.async_set_unique_id(discovery_info.address)
         self._abort_if_unique_id_configured()
+        if _advertised_name(discovery_info) is None:
+            discovery_info = await self._async_wait_for_name(discovery_info)
+            # It may have been picked from the list meanwhile.
+            self._abort_if_unique_id_configured()
         self._discovery_info = discovery_info
         return await self.async_step_bluetooth_confirm()
+
+    async def _async_wait_for_name(
+        self, discovery_info: BluetoothServiceInfoBleak
+    ) -> BluetoothServiceInfoBleak:
+        """Listen for the lamp's name, and do without it if none comes.
+
+        Name and service data are too long for one packet together, so the name
+        comes with the scan response, which only an active scan asks for. Home
+        Assistant scans passively by default, and hears the lamp nameless first.
+        """
+        try:
+            return await async_process_advertisements(
+                self.hass,
+                lambda info: _advertised_name(info) is not None,
+                {"address": discovery_info.address},
+                BluetoothScanningMode.ACTIVE,
+                NAME_TIMEOUT,
+            )
+        except TimeoutError:
+            return discovery_info
 
     async def async_step_bluetooth_confirm(
         self, user_input: dict[str, Any] | None = None
