@@ -96,8 +96,11 @@ flowchart TD
 ```
 
 1. **`config_flow.py`** finds devices whose advertised name starts with
-   `Glowrium` (auto-discovered via the manifest Bluetooth matcher, or picked from
-   a list) and creates a config entry holding just the BLE `address`.
+   `Glowrium`, or that advertise the `facebd00` service data (auto-discovered via
+   the manifest Bluetooth matchers, or picked from a list), and creates a config
+   entry holding just the BLE `address`. A lamp discovered without its name is
+   listened to for up to 10 s with an active scan: the name comes with the scan
+   response, which a passive scan does not ask for.
 2. **`__init__.py` · `async_setup_entry`** constructs a `GlowriumCoordinator`,
    calls `async_start()` (which begins watching for and connecting to the lamp),
    stashes it in `entry.runtime_data`, and forwards the config entry to every
