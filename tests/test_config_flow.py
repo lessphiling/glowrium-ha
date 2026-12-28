@@ -1,12 +1,16 @@
 """Tests for the Glowrium config flow."""
 
+from collections.abc import Callable
 import json
 from pathlib import Path
 from unittest.mock import patch
 
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
-from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
+from homeassistant.components.bluetooth import (
+    BluetoothScanningMode,
+    BluetoothServiceInfoBleak,
+)
 from homeassistant.components.config.config_entries import (
     ConfigManagerFlowIndexView,
 )
@@ -26,6 +30,10 @@ from .ha_common import MockConfigEntry
 
 GLOWRIUM_ADDRESS = "AA:BB:CC:DD:EE:FF"
 GLOWRIUM_NAME = "Glowrium-G7_1234"
+
+PROCESS_ADVERTISEMENTS = (
+    "custom_components.glowrium.config_flow.async_process_advertisements"
+)
 
 INTEGRATION = Path(__file__).parent.parent / "custom_components" / "glowrium"
 # What the form that lists the lamps is given to say, in strings.json and in
@@ -245,7 +253,10 @@ async def test_a_discovered_lamp_without_a_name_is_given_the_familys(
 ) -> None:
     """A G10 advertises no name: the card and the entry say what it is."""
     named = f"Glowrium ({GLOWRIUM_ADDRESS})"
-    with patch("custom_components.glowrium.async_setup_entry", return_value=True):
+    with (
+        patch("custom_components.glowrium.async_setup_entry", return_value=True),
+        patch(PROCESS_ADVERTISEMENTS, side_effect=TimeoutError) as wait,
+    ):
         result = await hass.config_entries.flow.async_init(
             DOMAIN,
             context={"source": SOURCE_BLUETOOTH},
@@ -253,6 +264,7 @@ async def test_a_discovered_lamp_without_a_name_is_given_the_familys(
                 name=None, service_data={SERVICE_DATA_UUID: bytes.fromhex("0063")}
             ),
         )
+        assert len(wait.mock_calls) == 1
         assert result["description_placeholders"] == {"name": named}
         progress = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
         assert progress[0]["context"]["title_placeholders"] == {"name": named}
@@ -263,6 +275,74 @@ async def test_a_discovered_lamp_without_a_name_is_given_the_familys(
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["title"] == named
+
+
+async def test_a_lamp_heard_before_its_name_is_waited_for(
+    hass: HomeAssistant,
+) -> None:
+    """The name comes with the scan response, so after the first advertisement.
+
+    It is asked for with an active scan of that one lamp, and an advertisement
+    that still lacks the name does not end the wait.
+    """
+    nameless = _service_info(
+        name=None, service_data={SERVICE_DATA_UUID: bytes.fromhex("0063")}
+    )
+
+    async def _process(
+        hass: HomeAssistant,
+        callback: Callable[[BluetoothServiceInfoBleak], bool],
+        match_dict: dict[str, str],
+        mode: BluetoothScanningMode,
+        seconds: int,
+    ) -> BluetoothServiceInfoBleak:
+        assert match_dict == {"address": GLOWRIUM_ADDRESS}
+        assert mode is BluetoothScanningMode.ACTIVE
+        assert seconds == 10
+        assert not callback(nameless)
+        named = _service_info()
+        assert callback(named)
+        return named
+
+    with (
+        patch("custom_components.glowrium.async_setup_entry", return_value=True),
+        patch(PROCESS_ADVERTISEMENTS, side_effect=_process),
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": SOURCE_BLUETOOTH}, data=nameless
+        )
+        assert result["description_placeholders"] == {"name": GLOWRIUM_NAME}
+        progress = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+        assert progress[0]["context"]["title_placeholders"] == {"name": GLOWRIUM_NAME}
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], user_input={}
+        )
+        await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["title"] == GLOWRIUM_NAME
+
+
+async def test_a_lamp_set_up_while_its_name_is_waited_for_gets_no_card(
+    hass: HomeAssistant,
+) -> None:
+    """It can be picked from the list in those seconds, and is then taken."""
+
+    async def _process(*_: object) -> BluetoothServiceInfoBleak:
+        _configured(hass)
+        return _service_info()
+
+    with patch(PROCESS_ADVERTISEMENTS, side_effect=_process):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": SOURCE_BLUETOOTH},
+            data=_service_info(
+                name=None, service_data={SERVICE_DATA_UUID: bytes.fromhex("0063")}
+            ),
+        )
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
 
 
 @pytest.mark.parametrize(
